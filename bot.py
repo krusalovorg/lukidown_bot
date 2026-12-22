@@ -607,13 +607,14 @@ async def send_result(
     if thumb and thumb.exists() and thumb.stat().st_size > 0:
         thumb_path = str(thumb)
 
-    last_up = [0.0]
+    last_upload_update = 0.0
 
     async def upload_progress(current: int, total: int):
+        nonlocal last_upload_update
         try:
-            now = time.time()
-            if now - last_up[0] >= 1.5 or current == total:
-                last_up[0] = now
+            now = time.monotonic()
+            if current < total and now - last_upload_update >= 4:
+                last_upload_update = now
                 pct = (current / total * 100) if total else 0
                 size_cur = _human_size(current)
                 size_tot = _human_size(total) if total else "?"
@@ -888,12 +889,17 @@ async def _process_queued_download(task: QueueTask):
         asyncio.create_task(_update_waiting_queue_positions())
         return
 
-    last_progress = [""]
+    last_progress = ""
+    last_progress_update = 0.0
 
     async def on_progress(text: str):
-        if text != last_progress[0]:
-            last_progress[0] = text
-            await _safe_edit(status_msg, text, reply_markup=_keyboard_cancel(user_lang))
+        nonlocal last_progress, last_progress_update
+        now = time.monotonic()
+        if text == last_progress or now - last_progress_update < 4:
+            return
+        last_progress = text
+        last_progress_update = now
+        await _safe_edit(status_msg, text, reply_markup=_keyboard_cancel(user_lang))
 
     def should_cancel() -> bool:
         return media_service.queue.is_cancel_requested_sync(task.user_id)

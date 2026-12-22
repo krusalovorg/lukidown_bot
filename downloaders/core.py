@@ -6,6 +6,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 import yt_dlp
@@ -390,32 +391,34 @@ async def _clean_apple_music_title(raw: str) -> tuple[str, str]:
     return "", left
 
 
+@lru_cache(maxsize=256)
+def _extract_media_preview(url: str, _cache_window: int) -> MediaPreview:
+    opts = {**_base_ydl_opts(url=url), "skip_download": True, "playlist_items": "1"}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+    if info and info.get("_type") == "playlist":
+        info = next((entry for entry in info.get("entries") or () if entry), None)
+    if not info:
+        raise ValueError("No media metadata")
+
+    formats = info.get("formats") or [info]
+    heights = {
+        int(entry["height"])
+        for entry in formats
+        if entry.get("height") and entry.get("vcodec") not in (None, "none")
+    }
+    codecs = frozenset(
+        entry["acodec"].split(".", 1)[0].lower()
+        for entry in formats
+        if entry.get("acodec") not in (None, "none", "")
+    )
+    return MediaPreview(info.get("thumbnail"), tuple(sorted(heights, reverse=True)), codecs)
+
+
 async def get_media_preview(url: str) -> MediaPreview:
-    """Read the cover and available formats in one metadata request."""
-    def extract() -> MediaPreview:
-        opts = {**_base_ydl_opts(url=url), "skip_download": True, "playlist_items": "1"}
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-        if info and info.get("_type") == "playlist":
-            info = next((entry for entry in info.get("entries") or () if entry), None)
-        if not info:
-            return MediaPreview()
-
-        formats = info.get("formats") or [info]
-        heights = {
-            int(entry["height"])
-            for entry in formats
-            if entry.get("height") and entry.get("vcodec") not in (None, "none")
-        }
-        codecs = frozenset(
-            entry["acodec"].split(".", 1)[0].lower()
-            for entry in formats
-            if entry.get("acodec") not in (None, "none", "")
-        )
-        return MediaPreview(info.get("thumbnail"), tuple(sorted(heights, reverse=True)), codecs)
-
+    """Read the cover and formats, reusing successful results within each ten-minute window."""
     try:
-        return await asyncio.to_thread(extract)
+        return await asyncio.to_thread(_extract_media_preview, url, int(time.monotonic() // 600))
     except Exception as error:  # noqa: BLE001
         log.debug("Unable to read media preview: %s", error)
         return MediaPreview()
@@ -466,6 +469,7 @@ async def download_ytdlp(
             asyncio.run_coroutine_threadsafe(on_progress(msg), loop)
     max_mb = config.MAX_FILE_SIZE_MB
     afmt = AUDIO_FORMATS.get(audio_format, AUDIO_FORMATS["mp3_192"])
+    fallback_audio = "bestaudio/best[height<=360]/best" if afmt["codec"] == "mp3" else "bestaudio/best"
     common_meta = [
         *(["-metadata", f"title={music_title}"] if music_title else []),
         *(["-metadata", f"artist={music_artist}"] if music_artist else []),
@@ -487,7 +491,7 @@ async def download_ytdlp(
                 "-metadata", "purl=",
             ]
         else:
-            fmt = "bestaudio/best"
+            fmt = fallback_audio
             postprocessors = [
                 {"key": "FFmpegExtractAudio", "preferredcodec": codec, "preferredquality": quality},
                 {"key": "FFmpegMetadata"},
@@ -533,10 +537,22 @@ async def download_ytdlp(
         ]
     max_bytes = config.MAX_FILE_SIZE_MB * 1024 * 1024
     is_search = url.startswith(("ytsearch", "ytmusicsearch", "gvsearch", "yvsearch", "scsearch"))
+
+    def check_download(info: dict, *, incomplete):
+        if should_cancel and should_cancel():
+            raise DownloadCancelled("download cancelled")
+        if not incomplete:
+            size = info.get("filesize") or info.get("filesize_approx")
+            if size and size > max_bytes:
+                raise FileTooLarge(f"file too large: ~{_human_size(size)} (limit {max_mb} MB)")
+        return None
+
     common_opts = {
         **_base_ydl_opts(url=url),
         "outtmpl": str(tmpdir / "%(id)s.%(ext)s"),
         "writethumbnail": True,
+        "noprogress": True,
+        "match_filter": check_download,
         "postprocessors": postprocessors,
         "progress_hooks": [_progress_hook(sync_cb, should_cancel=should_cancel, max_bytes=max_bytes)],
         "postprocessor_hooks": [_postprocessor_hook(sync_cb)],
@@ -546,29 +562,6 @@ async def download_ytdlp(
         common_opts["noplaylist"] = False
 
     ydl_opts = {**common_opts, "format": fmt}
-    def _get_info(opts: dict):
-        preflight = {**_base_ydl_opts(url=url), "skip_download": True, "format": opts.get("format", "best")}
-        if is_search:
-            preflight["noplaylist"] = False
-        with yt_dlp.YoutubeDL(preflight) as ydl:
-            return ydl.extract_info(url, download=False)
-    try:
-        preflight_info = await loop.run_in_executor(None, _get_info, ydl_opts)
-        if preflight_info:
-            target_info = preflight_info
-            if preflight_info.get("_type") == "playlist" and preflight_info.get("entries"):
-                entries = [e for e in preflight_info["entries"] if e]
-                if entries:
-                    target_info = entries[0]
-            est = target_info.get("filesize") or target_info.get("filesize_approx") or 0
-            if est and est > max_bytes:
-                raise FileTooLarge(
-                    f"file too large: ~{_human_size(est)} (limit {config.MAX_FILE_SIZE_MB} MB)"
-                )
-    except (FileTooLarge, DownloadCancelled):
-        raise
-    except Exception as e:  # noqa: BLE001
-        log.debug("Preflight info extraction failed: %s", e)
     converted = False
     def _run(opts: dict):
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -581,7 +574,7 @@ async def download_ytdlp(
         if not _is_format_unavailable(e):
             raise RuntimeError(str(e)) from e
         converted = True
-        fallback_fmt = "bestaudio/best" if want_audio else "best/b"
+        fallback_fmt = fallback_audio if want_audio else "best/b"
         fallback_opts = {**common_opts, "format": fallback_fmt}
         fallback_opts.pop("cookiefile", None)
         if is_search:
