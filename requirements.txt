@@ -6,7 +6,7 @@ aiofiles
 python-dotenv
 Pillow
 mutagen
-SQLAlchemy
+SQLAlchemy[asyncio]
 asyncpg
 redis
 httpx[socks]

@@ -19,7 +19,9 @@ from pyrogram.types import (
     InputMediaAudio,
     InputMediaVideo,
     InputTextMessageContent,
+    LinkPreviewOptions,
     Message,
+    ReplyParameters,
 )
 
 from config import config
@@ -83,6 +85,7 @@ app = Client(
 )
 
 _YOUTUBE_CODECS: set[str] = {"opus", "mp4a"}
+_SEARCH_TRIGGER = re.compile(r"^\s*(?:search|найти)\s+(\S.*)$", re.IGNORECASE | re.DOTALL)
 
 EMOJI_CANCEL = "5240241223632954241"
 EMOJI_MOVIE = "5375464961822695044"
@@ -131,6 +134,16 @@ def _keyboard_cancel(lang: str = "ru") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(get_text(lang, "btn_cancel"), callback_data="cancel_download", style=ButtonStyle.DANGER, icon_custom_emoji_id=EMOJI_CANCEL)]
     ])
+
+
+def _link_preview(url: str) -> LinkPreviewOptions:
+    return LinkPreviewOptions(url=url, prefer_large_media=True, show_above_text=True)
+
+
+def _reply_to_request(message_id: int | None) -> ReplyParameters | None:
+    if message_id is None:
+        return None
+    return ReplyParameters(message_id=message_id)
 
 
 def _keyboard_fmt(platform: Platform, lang: str = "ru") -> InlineKeyboardMarkup:
@@ -508,25 +521,39 @@ def get_stable_id(query: str, fmt: str) -> str:
     return f"{fmt}_{hash_str}"
 
 
-async def _send_cached_media(chat_id: int, entry: CacheEntry, lang: str = "ru"):
+async def _send_cached_media(
+    chat_id: int,
+    entry: CacheEntry,
+    lang: str = "ru",
+    reply_parameters: ReplyParameters | None = None,
+):
     """Send media file using cached Telegram file_id."""
-    caption = _cache_caption(entry, lang=lang)
+    send_options = {
+        "caption": _cache_caption(entry, lang=lang),
+        "parse_mode": ParseMode.MARKDOWN,
+        "reply_parameters": reply_parameters,
+    }
     try:
         if entry.media_type == "audio":
-            return await app.send_audio(chat_id, audio=entry.file_id, caption=caption, parse_mode=ParseMode.MARKDOWN)
+            return await app.send_audio(chat_id, audio=entry.file_id, **send_options)
         if entry.media_type == "video":
-            return await app.send_video(chat_id, video=entry.file_id, caption=caption, parse_mode=ParseMode.MARKDOWN)
+            return await app.send_video(chat_id, video=entry.file_id, **send_options)
         if entry.media_type == "photo":
-            return await app.send_photo(chat_id, photo=entry.file_id, caption=caption, parse_mode=ParseMode.MARKDOWN)
-        return await app.send_document(chat_id, document=entry.file_id, caption=caption, parse_mode=ParseMode.MARKDOWN)
-    except ValueError as e:
-
+            return await app.send_photo(chat_id, photo=entry.file_id, **send_options)
+    except ValueError as error:
         log.warning("cached media_type=%s mismatched real file type, falling back to document: %s",
-                    entry.media_type, e)
-        return await app.send_document(chat_id, document=entry.file_id, caption=caption, parse_mode=ParseMode.MARKDOWN)
+                    entry.media_type, error)
+    return await app.send_document(chat_id, document=entry.file_id, **send_options)
 
 
-async def send_result(chat_id: int, result, status_msg: Message, url: str | None = None, lang: str = "ru"):
+async def send_result(
+    chat_id: int,
+    result,
+    status_msg: Message,
+    url: str | None = None,
+    lang: str = "ru",
+    reply_parameters: ReplyParameters | None = None,
+):
     """Send downloaded media result file to specified Telegram chat."""
     cap = _caption(result, url, lang=lang)
     fp = result.filepath
@@ -563,6 +590,7 @@ async def send_result(chat_id: int, result, status_msg: Message, url: str | None
                 "caption": cap,
                 "parse_mode": ParseMode.MARKDOWN,
                 "progress": upload_progress,
+                "reply_parameters": reply_parameters,
             }
             if result.uploader:
                 kwargs["performer"] = result.uploader
@@ -648,6 +676,7 @@ async def send_result(chat_id: int, result, status_msg: Message, url: str | None
                 document=str(fp),
                 caption=cap,
                 parse_mode=ParseMode.MARKDOWN,
+                reply_parameters=reply_parameters,
             )
         except Exception as fallback_err:
             log.error("Final fallback send_document failed: %s", fallback_err)
@@ -658,7 +687,14 @@ async def send_result(chat_id: int, result, status_msg: Message, url: str | None
     return sent_message, media_type
 
 
-async def _try_send_cached(chat_id: int, user_id: int, media_key: str, status_msg: Message | None = None, lang: str = "ru") -> bool:
+async def _try_send_cached(
+    chat_id: int,
+    user_id: int,
+    media_key: str,
+    status_msg: Message | None = None,
+    lang: str = "ru",
+    reply_parameters: ReplyParameters | None = None,
+) -> bool:
     """Attempt sending cached media if matching key is found in storage."""
     cached = await media_service.storage.get_cache(media_key)
     if cached is None:
@@ -666,7 +702,7 @@ async def _try_send_cached(chat_id: int, user_id: int, media_key: str, status_ms
 
     if status_msg is not None:
         await _safe_edit(status_msg, get_text(lang, "found_in_cache"))
-    await _send_cached_media(chat_id, cached, lang=lang)
+    await _send_cached_media(chat_id, cached, lang=lang, reply_parameters=reply_parameters)
     await media_service.storage.add_history(user_id, media_key)
     if status_msg is not None:
         await _safe_delete(status_msg)
@@ -707,6 +743,7 @@ async def _enqueue_download(
         season: int | None = None,
         episode: int | None = None,
         translation_id: int | None = None,
+        reply_to_message_id: int | None = None,
 ):
     """Create and push a new download QueueTask into Redis queue."""
     media_key = await media_service.compute_media_key(
@@ -723,7 +760,10 @@ async def _enqueue_download(
         translation_id=translation_id,
     )
 
-    if await _try_send_cached(chat_id, user_id, media_key, status_msg=status_msg):
+    if await _try_send_cached(
+        chat_id, user_id, media_key, status_msg=status_msg,
+        reply_parameters=_reply_to_request(reply_to_message_id),
+    ):
         return
 
     task = QueueTask(
@@ -744,6 +784,7 @@ async def _enqueue_download(
         season=season,
         episode=episode,
         translation_id=translation_id,
+        reply_to_message_id=reply_to_message_id,
     )
     await media_service.queue.enqueue(task)
     user_lang = (await media_service.storage.get_user_language(user_id)) or "ru"
@@ -766,7 +807,11 @@ async def _process_queued_download(task: QueueTask):
         await _safe_edit(status_msg, get_text(user_lang, "task_processing_started"), reply_markup=_keyboard_cancel(user_lang))
     asyncio.create_task(_update_waiting_queue_positions())
 
-    if task.media_key and await _try_send_cached(task.chat_id, task.user_id, task.media_key, status_msg=status_msg, lang=user_lang):
+    reply_parameters = _reply_to_request(task.reply_to_message_id)
+    if task.media_key and await _try_send_cached(
+        task.chat_id, task.user_id, task.media_key, status_msg=status_msg, lang=user_lang,
+        reply_parameters=reply_parameters,
+    ):
         await media_service.queue.clear_active(task.user_id, task.task_id)
         asyncio.create_task(_update_waiting_queue_positions())
         return
@@ -800,7 +845,10 @@ async def _process_queued_download(task: QueueTask):
                 translation_id=task.translation_id,
                 lang=user_lang,
             )
-            sent_message, media_type = await send_result(task.chat_id, result, status_msg, url=task.url, lang=user_lang)
+            sent_message, media_type = await send_result(
+                task.chat_id, result, status_msg, url=task.url, lang=user_lang,
+                reply_parameters=reply_parameters,
+            )
 
             if sent_message and task.media_key:
                 file_id = None
@@ -1004,43 +1052,41 @@ async def cmd_saves(client: Client, msg: Message):
     )
 
 
-@app.on_message(filters.command("search"))
+@app.on_message(filters.command("search") | (filters.text & filters.regex(_SEARCH_TRIGGER)))
 async def cmd_search(client: Client, msg: Message):
-    """Handle /search command to search audio tracks by query text."""
+    """Find a track on YouTube and queue the first result as MP3."""
     lang = await _ensure_user_lang(msg)
     if not lang:
         return
-    args = msg.text.partition(" ")[2].strip()
-
-    if not args:
-        await msg.reply_text(
-            get_text(lang, "search_usage"),
-            parse_mode=ParseMode.MARKDOWN,
-        )
+    text = msg.text or msg.caption or ""
+    trigger = _SEARCH_TRIGGER.match(text)
+    parts = text.split(maxsplit=1)
+    if trigger is not None:
+        args = trigger.group(1).strip()
+    elif len(parts) == 2:
+        args = parts[1].strip()
+    else:
+        await msg.reply_text(get_text(lang, "search_usage"))
         return
 
     title, artist, query = _parse_search_query(args)
-    if query is None:
-        await msg.reply_text(
-            get_text(lang, "search_usage"),
-            parse_mode=ParseMode.MARKDOWN,
-        )
-        return
-
     reply = await msg.reply_text(
-        get_text(lang, "select_audio_format"),
-        reply_markup=_keyboard_audio_format(_YOUTUBE_CODECS, show_back=False, lang=lang),
+        get_text(lang, "task_processing_started"),
+        reply_parameters=_reply_to_request(msg.id),
     )
-    await media_service.pending.set(f"{msg.chat.id}:{reply.id}", {
-        "url": None,
-        "platform": _platform_to_json(Platform.UNKNOWN),
-        "want_audio": True,
-        "available_codecs": list(_YOUTUBE_CODECS),
-        "search_query": query,
-        "music_title": title,
-        "music_artist": artist,
-        "user_id": msg.from_user.id,
-    })
+    if reply is not None:
+        await _enqueue_download(
+            chat_id=msg.chat.id,
+            user_id=msg.from_user.id,
+            url=None,
+            platform=Platform.UNKNOWN,
+            want_audio=True,
+            status_msg=reply,
+            search_query=" ".join((query or args).split()),
+            music_title=title,
+            music_artist=artist,
+            reply_to_message_id=msg.id,
+        )
 
 
 @app.on_message(filters.text & ~filters.command(["start", "settings", "help", "queue", "cancel", "saves", "search"]))
@@ -1112,27 +1158,29 @@ async def handle_url(client: Client, msg: Message):
             )
         return
 
-    if platform in (Platform.SPOTIFY, Platform.SHAZAM, Platform.YANDEX, Platform.SOUNDCLOUD, Platform.VK_MUSIC):
-        reply = await msg.reply_text(
-            get_text(lang, "select_audio_format"),
-            reply_markup=_keyboard_audio_format(_YOUTUBE_CODECS, show_back=False, lang=lang),
-        )
-        await media_service.pending.set(f"{msg.chat.id}:{reply.id}", {
-            "url": url,
-            "platform": _platform_to_json(platform),
-            "want_audio": True,
-            "available_codecs": list(_YOUTUBE_CODECS),
-            "user_id": msg.from_user.id,
-        })
-        return
-
-    reply = await msg.reply_text(get_text(lang, "select_format"), reply_markup=_keyboard_fmt(platform, lang=lang))
-    await media_service.pending.set(f"{msg.chat.id}:{reply.id}", {
+    state = {
         "url": url,
         "platform": _platform_to_json(platform),
         "want_audio": None,
         "user_id": msg.from_user.id,
-    })
+    }
+    if platform in (Platform.SPOTIFY, Platform.SHAZAM, Platform.YANDEX, Platform.SOUNDCLOUD, Platform.VK_MUSIC):
+        prompt = get_text(lang, "select_audio_format")
+        keyboard = _keyboard_audio_format(_YOUTUBE_CODECS, show_back=False, lang=lang)
+        state["want_audio"] = True
+        state["available_codecs"] = list(_YOUTUBE_CODECS)
+    else:
+        prompt = get_text(lang, "select_format")
+        keyboard = _keyboard_fmt(platform, lang=lang)
+
+    reply = await msg.reply_text(
+        prompt,
+        link_preview_options=_link_preview(url),
+        reply_parameters=_reply_to_request(msg.id),
+        reply_markup=keyboard,
+    )
+    if reply is not None:
+        await media_service.pending.set(f"{msg.chat.id}:{reply.id}", state)
 
 
 @app.on_callback_query(filters.regex(r"^fmt:(video|audio)$"))
@@ -1147,12 +1195,13 @@ async def cb_fmt(client: Client, cq: CallbackQuery):
 
     await cq.answer()
     platform = _platform_from_json(state["platform"])
+    preview = _link_preview(state["url"])
 
     if cq.data == "fmt:video":
         state["want_audio"] = False
         getting_qualities = get_text(lang, "getting_qualities")
         select_quality = get_text(lang, "select_quality")
-        await cq.message.edit_text(getting_qualities)
+        await cq.message.edit_text(getting_qualities, link_preview_options=preview)
         if platform == Platform.KINOPOISK:
             heights = [1080, 720, 480, 360]
         else:
@@ -1161,12 +1210,13 @@ async def cb_fmt(client: Client, cq: CallbackQuery):
         await media_service.pending.set(key, state)
         await cq.message.edit_text(
             select_quality,
+            link_preview_options=preview,
             reply_markup=_keyboard_video_quality(heights or None, lang=lang),
         )
     else:
         state["want_audio"] = True
         getting_formats = get_text(lang, "getting_formats")
-        await cq.message.edit_text(getting_formats)
+        await cq.message.edit_text(getting_formats, link_preview_options=preview)
         if platform == Platform.KINOPOISK:
             codecs = {"mp3_192"}
         else:
@@ -1175,6 +1225,7 @@ async def cb_fmt(client: Client, cq: CallbackQuery):
         await media_service.pending.set(key, state)
         await cq.message.edit_text(
             get_text(lang, "select_audio_format"),
+            link_preview_options=preview,
             reply_markup=_keyboard_audio_format(codecs or None, lang=lang),
         )
 
@@ -1305,6 +1356,7 @@ async def cb_kp_translation(client: Client, cq: CallbackQuery):
 
     await cq.message.edit_text(
         get_text(lang, "select_format"),
+        link_preview_options=_link_preview(state["url"]),
         reply_markup=_keyboard_fmt(Platform.KINOPOISK, lang=lang),
     )
 
@@ -1328,7 +1380,11 @@ async def cb_back(client: Client, cq: CallbackQuery):
 
     state["want_audio"] = None
     await media_service.pending.set(key, state)
-    await cq.message.edit_text(get_text(lang, "select_format"), reply_markup=_keyboard_fmt(platform, lang=lang))
+    await cq.message.edit_text(
+        get_text(lang, "select_format"),
+        link_preview_options=_link_preview(state["url"]),
+        reply_markup=_keyboard_fmt(platform, lang=lang),
+    )
 
 
 

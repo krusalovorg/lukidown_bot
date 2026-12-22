@@ -55,10 +55,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "download_timeout": "Превышено время ожидания скачивания (тайм-аут). Сервер недоступен или файл слишком долго скачивался. Попробуйте еще раз.",
         "saves_empty": "Здесь появятся последние сохранённые файлы.",
         "saves_header": "Твои последние {limit} сохранений:",
-        "search_usage": (
-            "Использование:\n/search Название\nАвтор\n"
-            "или /search Автор - Название"
-        ),
+        "search_usage": "Напиши команду и название трека. Например, /search туса медуза или найти туса медуза.",
         "select_audio_format": "Выбери формат аудио:",
         "select_format": "Выбери формат:",
         "unsupported_platform": "Платформа не поддерживается.",
@@ -162,10 +159,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "download_timeout": "Download request timed out. The source server may be unavailable or file download took too long. Please try again.",
         "saves_empty": "Your recent saved files will appear here.",
         "saves_header": "Your last {limit} saves:",
-        "search_usage": (
-            "Usage:\n/search Title\nArtist\n"
-            "or /search Artist - Title"
-        ),
+        "search_usage": "Type a search command and the track name, for example /search One More Time or search One More Time.",
         "select_audio_format": "Select audio format:",
         "select_format": "Select format:",
         "unsupported_platform": "Platform is not supported.",
