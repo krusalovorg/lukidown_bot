@@ -56,6 +56,13 @@ STRINGS: dict[str, dict[str, str]] = {
         "saves_empty": "Здесь появятся последние сохранённые файлы.",
         "saves_header": "Твои последние {limit} сохранений:",
         "search_usage": "Напиши команду и название трека. Например, /search туса медуза или найти туса медуза.",
+        "vekna_promo_caption": (
+            "<b>✨ Vekna Platforms</b>\n\n"
+            "Выбирай AI-персонажа или создай своего. Он запомнит детали разговора, "
+            "а ты решишь, куда повернёт история.\n\n"
+            "🎲 Играй в одиночку или собирай групповую сцену с AI-мастером."
+        ),
+        "vekna_promo_button": "Попробовать Vekna",
         "select_audio_format": "Выбери формат аудио:",
         "select_format": "Выбери формат:",
         "unsupported_platform": "Платформа не поддерживается.",
@@ -160,6 +167,13 @@ STRINGS: dict[str, dict[str, str]] = {
         "saves_empty": "Your recent saved files will appear here.",
         "saves_header": "Your last {limit} saves:",
         "search_usage": "Type a search command and the track name, for example /search One More Time or search One More Time.",
+        "vekna_promo_caption": (
+            "<b>✨ Vekna Platforms</b>\n\n"
+            "Choose an AI character or create your own. They remember the details, "
+            "and you decide where the story goes.\n\n"
+            "🎲 Play solo or start a group scene with an AI game master."
+        ),
+        "vekna_promo_button": "Try Vekna",
         "select_audio_format": "Select audio format:",
         "select_format": "Select format:",
         "unsupported_platform": "Platform is not supported.",

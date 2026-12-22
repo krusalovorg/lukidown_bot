@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from pyrogram import Client, filters, idle
@@ -687,6 +688,31 @@ async def send_result(
     return sent_message, media_type
 
 
+async def _maybe_send_vekna_promo(message: Message, lang: str) -> None:
+    """Show the Vekna card once per chat per UTC day after sending a file."""
+    if not config.VEKNA_PROMO_ENABLED:
+        return
+
+    locale = "ru" if lang == "ru" else "en"
+    art = Path(__file__).with_name("assets") / f"vekna-og-{locale}.png"
+    day = datetime.now(timezone.utc).date().isoformat()
+    key = f"promotion:vekna:{message.chat.id}:{day}"
+    try:
+        if not await media_service.redis.set(key, "1", nx=True, ex=86400):
+            return
+        await message.reply_photo(
+            photo=str(art),
+            caption=get_text(locale, "vekna_promo_caption"),
+            parse_mode=ParseMode.HTML,
+            disable_notification=True,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+                get_text(locale, "vekna_promo_button"), url=f"https://vekna.app/{locale}",
+            )]]),
+        )
+    except Exception:
+        log.warning("Could not send Vekna promotion in chat %s", message.chat.id, exc_info=True)
+
+
 async def _try_send_cached(
     chat_id: int,
     user_id: int,
@@ -702,10 +728,12 @@ async def _try_send_cached(
 
     if status_msg is not None:
         await _safe_edit(status_msg, get_text(lang, "found_in_cache"))
-    await _send_cached_media(chat_id, cached, lang=lang, reply_parameters=reply_parameters)
+    sent_message = await _send_cached_media(chat_id, cached, lang=lang, reply_parameters=reply_parameters)
     await media_service.storage.add_history(user_id, media_key)
     if status_msg is not None:
         await _safe_delete(status_msg)
+    if sent_message is not None:
+        await _maybe_send_vekna_promo(sent_message, lang)
     return True
 
 
@@ -760,8 +788,9 @@ async def _enqueue_download(
         translation_id=translation_id,
     )
 
+    user_lang = (await media_service.storage.get_user_language(user_id)) or "ru"
     if await _try_send_cached(
-        chat_id, user_id, media_key, status_msg=status_msg,
+        chat_id, user_id, media_key, status_msg=status_msg, lang=user_lang,
         reply_parameters=_reply_to_request(reply_to_message_id),
     ):
         return
@@ -787,7 +816,6 @@ async def _enqueue_download(
         reply_to_message_id=reply_to_message_id,
     )
     await media_service.queue.enqueue(task)
-    user_lang = (await media_service.storage.get_user_language(user_id)) or "ru"
     pos, total = await media_service.queue.get_task_position(task.task_id)
     if pos > 1:
         text = get_text(user_lang, "queue_position", pos=pos, total=total)
@@ -849,6 +877,8 @@ async def _process_queued_download(task: QueueTask):
                 task.chat_id, result, status_msg, url=task.url, lang=user_lang,
                 reply_parameters=reply_parameters,
             )
+            if sent_message is not None:
+                await _maybe_send_vekna_promo(sent_message, user_lang)
 
             if sent_message and task.media_key:
                 file_id = None
