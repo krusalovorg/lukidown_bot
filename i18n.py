@@ -22,6 +22,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_settings": "Настройки",
         "btn_video": "Видео",
         "btn_audio": "Аудио",
+        "btn_more_audio": "Другие аудиоформаты",
         "btn_back": "Назад",
         "btn_cancel": "Отменить",
         "btn_lang_ru": "🇷🇺 Русский",
@@ -58,9 +59,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "search_usage": "Напиши команду и название трека. Например, /search туса медуза или найти туса медуза.",
         "vekna_promo_caption": (
             "<b>✨ Vekna Platforms</b>\n\n"
-            "Выбирай AI-персонажа или создай своего. Он запомнит детали разговора, "
-            "а ты решишь, куда повернёт история.\n\n"
-            "🎲 Играй в одиночку или собирай групповую сцену с AI-мастером."
+            "AI-персонажи помнят разговор.\n"
+            "Выбирай героя или создай своего.\n\n"
+            "🎲 Играй один или с друзьями."
         ),
         "vekna_promo_button": "Попробовать Vekna",
         "select_audio_format": "Выбери формат аудио:",
@@ -133,6 +134,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_settings": "Settings",
         "btn_video": "Video",
         "btn_audio": "Audio",
+        "btn_more_audio": "More audio formats",
         "btn_back": "Back",
         "btn_cancel": "Cancel",
         "btn_lang_ru": "🇷🇺 Russian",
@@ -169,9 +171,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "search_usage": "Type a search command and the track name, for example /search One More Time or search One More Time.",
         "vekna_promo_caption": (
             "<b>✨ Vekna Platforms</b>\n\n"
-            "Choose an AI character or create your own. They remember the details, "
-            "and you decide where the story goes.\n\n"
-            "🎲 Play solo or start a group scene with an AI game master."
+            "AI characters remember your chat.\n"
+            "Pick a character or create your own.\n\n"
+            "🎲 Play solo or with friends."
         ),
         "vekna_promo_button": "Try Vekna",
         "select_audio_format": "Select audio format:",

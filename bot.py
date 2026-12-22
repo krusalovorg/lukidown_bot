@@ -7,10 +7,13 @@ import logging
 import re
 import time
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 
+from httpx import HTTPError
 from pyrogram import Client, filters, idle
 from pyrogram.enums import ButtonStyle, ParseMode
+from pyrogram.errors import RPCError
 from pyrogram.types import (
     CallbackQuery,
     ChosenInlineResult,
@@ -36,9 +39,11 @@ from downloaders import (
     fetch_kinopoisk_info,
     get_available_audio_codecs,
     get_available_video_heights,
+    get_media_preview,
     list_episodes,
 )
 from downloaders.core import _human_size
+from downloaders.http import get_http_client
 from health import init as health_init
 from health import start_health_server
 from i18n import EMOJI_RU, EMOJI_US, get_text
@@ -167,6 +172,38 @@ def _keyboard_video_quality(available_heights: list[int] | None = None, lang: st
         rows.append([InlineKeyboardButton(info["label"], callback_data=f"vq:{key}", style=style, icon_custom_emoji_id=int(info["emoji"]))])
     rows.append([InlineKeyboardButton(get_text(lang, "btn_back"), callback_data="back:fmt", style=ButtonStyle.DANGER, icon_custom_emoji_id=EMOJI_BACK)])
     return InlineKeyboardMarkup(rows)
+
+
+def _keyboard_direct_formats(heights: list[int], has_audio: bool, lang: str) -> InlineKeyboardMarkup:
+    buttons = [InlineKeyboardButton(f"{height}p", callback_data=f"vq:{height}") for height in heights]
+    rows = [buttons[index:index + 2] for index in range(0, len(buttons), 2)]
+    if has_audio:
+        rows.append([
+            InlineKeyboardButton("🎧 MP3", callback_data="af:mp3_192"),
+            InlineKeyboardButton(get_text(lang, "btn_more_audio"), callback_data="fmt:audio"),
+        ])
+    return InlineKeyboardMarkup(rows)
+
+
+async def _preview_photo(url: str) -> str | BytesIO:
+    if not url.startswith("https://i.ytimg.com/"):
+        return url
+
+    http = await get_http_client()
+    async with http.stream("GET", url, timeout=5.0, follow_redirects=False) as response:
+        response.raise_for_status()
+        if response.headers.get("content-type", "").split(";", 1)[0] != "image/jpeg":
+            return url
+        photo = BytesIO()
+        async for chunk in response.aiter_bytes(chunk_size=65536):
+            if photo.tell() + len(chunk) > 5 * 1024 * 1024:
+                raise ValueError("Link thumbnail is too large")
+            photo.write(chunk)
+    if not photo.tell():
+        raise ValueError("Link thumbnail is empty")
+    photo.name = "preview.jpg"
+    photo.seek(0)
+    return photo
 
 
 def _keyboard_audio_format(codecs: set[str] | None = None, show_back: bool = True, lang: str = "ru") -> InlineKeyboardMarkup:
@@ -483,10 +520,17 @@ async def _store_inline_cache(user_id: int, media_key: str, result, want_audio: 
                 log.debug("Failed to delete shadow message: %s", e)
 
 
+async def _edit_status(msg: Message, text: str, reply_markup=None, *, preview: LinkPreviewOptions | None = None):
+    if msg.photo:
+        await msg.edit_caption(text, parse_mode=ParseMode.MARKDOWN, reply_markup=reply_markup)
+    else:
+        await msg.edit_text(text, parse_mode=ParseMode.MARKDOWN, link_preview_options=preview, reply_markup=reply_markup)
+
+
 async def _safe_edit(msg: Message, text: str, reply_markup=None):
-    """Edit message text safely ignoring exceptions."""
+    """Edit a status message without interrupting the download on failure."""
     try:
-        await msg.edit_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=reply_markup)
+        await _edit_status(msg, text, reply_markup)
     except Exception as e:  # noqa: BLE001
         log.debug("Failed to edit text safely: %s", e)
 
@@ -1191,6 +1235,7 @@ async def handle_url(client: Client, msg: Message):
         "want_audio": None,
         "user_id": msg.from_user.id,
     }
+    thumbnail_url = None
     if platform in (Platform.SPOTIFY, Platform.SHAZAM, Platform.YANDEX, Platform.SOUNDCLOUD, Platform.VK_MUSIC):
         prompt = get_text(lang, "select_audio_format")
         keyboard = _keyboard_audio_format(_YOUTUBE_CODECS, show_back=False, lang=lang)
@@ -1199,12 +1244,26 @@ async def handle_url(client: Client, msg: Message):
     else:
         prompt = get_text(lang, "select_format")
         keyboard = _keyboard_fmt(platform, lang=lang)
+        try:
+            preview = await asyncio.wait_for(get_media_preview(url), timeout=18)
+        except TimeoutError:
+            preview = None
+        if preview is not None:
+            thumbnail_url = preview.thumbnail_url
+            heights = sorted(int(height) for height in VIDEO_QUALITIES if int(height) in preview.video_heights)
+            if heights:
+                state["direct_heights"] = heights
+                state["available_codecs"] = sorted(preview.audio_codecs)
+                keyboard = _keyboard_direct_formats(heights, bool(preview.audio_codecs), lang)
 
-    reply = await msg.reply_text(
-        prompt,
-        link_preview_options=_link_preview(url),
-        reply_markup=keyboard,
-    )
+    reply = None
+    if thumbnail_url and thumbnail_url.startswith(("https://", "http://")):
+        try:
+            reply = await msg.reply_photo(await _preview_photo(thumbnail_url), caption=prompt, reply_markup=keyboard)
+        except (HTTPError, RPCError, OSError, ValueError) as error:
+            log.debug("Unable to send link thumbnail: %s", type(error).__name__)
+    if reply is None:
+        reply = await msg.reply_text(prompt, link_preview_options=_link_preview(url), reply_markup=keyboard)
     if reply is not None:
         await media_service.pending.set(f"{msg.chat.id}:{reply.id}", state)
 
@@ -1223,35 +1282,42 @@ async def cb_fmt(client: Client, cq: CallbackQuery):
     platform = _platform_from_json(state["platform"])
     preview = _link_preview(state["url"])
 
+    if cq.data == "fmt:audio" and state.get("direct_heights"):
+        await _edit_status(
+            cq.message, get_text(lang, "select_audio_format"), preview=preview,
+            reply_markup=_keyboard_audio_format(set(state["available_codecs"]) or None, lang=lang),
+        )
+        return
+
     if cq.data == "fmt:video":
         state["want_audio"] = False
         getting_qualities = get_text(lang, "getting_qualities")
         select_quality = get_text(lang, "select_quality")
-        await cq.message.edit_text(getting_qualities, link_preview_options=preview)
+        await _edit_status(cq.message, getting_qualities, preview=preview)
         if platform == Platform.KINOPOISK:
             heights = [1080, 720, 480, 360]
         else:
             heights = await get_available_video_heights(state["url"])
         state["available_heights"] = heights
         await media_service.pending.set(key, state)
-        await cq.message.edit_text(
-            select_quality,
-            link_preview_options=preview,
+        await _edit_status(
+            cq.message, select_quality,
+            preview=preview,
             reply_markup=_keyboard_video_quality(heights or None, lang=lang),
         )
     else:
         state["want_audio"] = True
         getting_formats = get_text(lang, "getting_formats")
-        await cq.message.edit_text(getting_formats, link_preview_options=preview)
+        await _edit_status(cq.message, getting_formats, preview=preview)
         if platform == Platform.KINOPOISK:
             codecs = {"mp3_192"}
         else:
             codecs = await get_available_audio_codecs(state["url"])
         state["available_codecs"] = list(codecs)
         await media_service.pending.set(key, state)
-        await cq.message.edit_text(
-            get_text(lang, "select_audio_format"),
-            link_preview_options=preview,
+        await _edit_status(
+            cq.message, get_text(lang, "select_audio_format"),
+            preview=preview,
             reply_markup=_keyboard_audio_format(codecs or None, lang=lang),
         )
 
@@ -1269,7 +1335,7 @@ async def cb_video_quality(client: Client, cq: CallbackQuery):
     quality = cq.data.split(":")[1]
     await cq.answer()
     adding_msg = get_text(lang, "adding_video_queue", quality=VIDEO_QUALITIES[quality]["label"])
-    await cq.message.edit_text(adding_msg)
+    await _safe_edit(cq.message, adding_msg)
 
     await _enqueue_download(
         chat_id=cq.message.chat.id,
@@ -1302,7 +1368,7 @@ async def cb_audio_format(client: Client, cq: CallbackQuery):
     label = AUDIO_FORMATS.get(afmt, {}).get("label", afmt)
     await cq.answer()
     adding_msg = get_text(lang, "adding_audio_queue", label=label)
-    await cq.message.edit_text(adding_msg)
+    await _safe_edit(cq.message, adding_msg)
 
     await _enqueue_download(
         chat_id=cq.message.chat.id,
@@ -1404,12 +1470,16 @@ async def cb_back(client: Client, cq: CallbackQuery):
         await cq.answer(get_text(lang, "cannot_go_back"), show_alert=True)
         return
 
-    state["want_audio"] = None
-    await media_service.pending.set(key, state)
-    await cq.message.edit_text(
-        get_text(lang, "select_format"),
-        link_preview_options=_link_preview(state["url"]),
-        reply_markup=_keyboard_fmt(platform, lang=lang),
+    heights = state.get("direct_heights")
+    if heights:
+        keyboard = _keyboard_direct_formats(heights, bool(state.get("available_codecs")), lang)
+    else:
+        state["want_audio"] = None
+        await media_service.pending.set(key, state)
+        keyboard = _keyboard_fmt(platform, lang=lang)
+    await _edit_status(
+        cq.message, get_text(lang, "select_format"),
+        preview=_link_preview(state["url"]), reply_markup=keyboard,
     )
 
 

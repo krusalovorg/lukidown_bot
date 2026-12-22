@@ -37,6 +37,13 @@ class DownloadResult:
     extra: dict = field(default_factory=dict)
 
 
+@dataclass(frozen=True, slots=True)
+class MediaPreview:
+    thumbnail_url: str | None = None
+    video_heights: tuple[int, ...] = ()
+    audio_codecs: frozenset[str] = frozenset()
+
+
 ProgressCallback = Callable[[str], Awaitable[None]]
 CancelCheck = Callable[[], bool]
 
@@ -53,6 +60,7 @@ VIDEO_QUALITIES = {
     "720": {"label": "HD / 720p", "emoji": "5287544765070454088"},
     "480": {"label": "SD / 480p", "emoji": "5287316036587106782"},
     "360": {"label": "Low / 360p", "emoji": "5287715971056806685"},
+    "240": {"label": "Low / 240p", "emoji": "5287715971056806685"},
 }
 
 
@@ -382,71 +390,45 @@ async def _clean_apple_music_title(raw: str) -> tuple[str, str]:
     return "", left
 
 
-async def get_available_video_heights(url: str) -> list[int]:
-    """Extract sorted list of available video heights for a URL using yt-dlp.
-
-    Args:
-        url: Media link.
-
-    Returns:
-        List of integer video heights in descending order.
-    """
-    loop = asyncio.get_event_loop()
-    def _run():
+async def get_media_preview(url: str) -> MediaPreview:
+    """Read the cover and available formats in one metadata request."""
+    def extract() -> MediaPreview:
         opts = {**_base_ydl_opts(url=url), "skip_download": True, "playlist_items": "1"}
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
-            if not info:
-                return []
-            if info.get("_type") == "playlist" and info.get("entries"):
-                formats = info["entries"][0].get("formats", []) if info["entries"] else []
-            else:
-                formats = info.get("formats", [])
-            return sorted(
-                {
-                    int(f["height"])
-                    for f in formats
-                    if f.get("height") and f.get("vcodec") not in (None, "none")
-                },
-                reverse=True,
-            )
+        if info and info.get("_type") == "playlist":
+            info = next((entry for entry in info.get("entries") or () if entry), None)
+        if not info:
+            return MediaPreview()
+
+        formats = info.get("formats") or [info]
+        heights = {
+            int(entry["height"])
+            for entry in formats
+            if entry.get("height") and entry.get("vcodec") not in (None, "none")
+        }
+        codecs = frozenset(
+            entry["acodec"].split(".", 1)[0].lower()
+            for entry in formats
+            if entry.get("acodec") not in (None, "none", "")
+        )
+        return MediaPreview(info.get("thumbnail"), tuple(sorted(heights, reverse=True)), codecs)
+
     try:
-        return await loop.run_in_executor(None, _run)
-    except Exception as e:  # noqa: BLE001
-        log.debug("get_available_video_heights failed: %s", e)
-        return []
+        return await asyncio.to_thread(extract)
+    except Exception as error:  # noqa: BLE001
+        log.debug("Unable to read media preview: %s", error)
+        return MediaPreview()
+
+
+async def get_available_video_heights(url: str) -> list[int]:
+    """Return the available video heights in descending order."""
+    return list((await get_media_preview(url)).video_heights)
 
 
 async def get_available_audio_codecs(url: str) -> set[str]:
-    """Extract set of available audio codecs for a URL using yt-dlp.
-
-    Args:
-        url: Media link.
-
-    Returns:
-        Set of audio codec name strings.
-    """
-    loop = asyncio.get_event_loop()
-    def _run():
-        opts = {**_base_ydl_opts(url=url), "skip_download": True, "playlist_items": "1"}
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-            if not info:
-                return set()
-            if info.get("_type") == "playlist" and info.get("entries"):
-                formats = info["entries"][0].get("formats", []) if info["entries"] else []
-            else:
-                formats = info.get("formats", [])
-            return {
-                f["acodec"].split(".")[0].lower()
-                for f in formats
-                if f.get("acodec") and f["acodec"] != "none"
-            }
-    try:
-        return await loop.run_in_executor(None, _run)
-    except Exception as e:  # noqa: BLE001
-        log.debug("get_available_audio_codecs failed: %s", e)
-        return set()
+    """Return the available audio codecs."""
+    return set((await get_media_preview(url)).audio_codecs)
 
 
 async def download_ytdlp(

@@ -10,6 +10,7 @@ from downloaders.core import (
     ProgressCallback,
     get_available_audio_codecs,
     get_available_video_heights,
+    get_media_preview,
 )
 from downloaders.http import aclose_http_clients
 from downloaders.kinopoisk import fetch_kinopoisk_info, list_episodes, list_seasons
@@ -29,6 +30,7 @@ __all__ = [
     "fetch_kinopoisk_info",
     "get_available_audio_codecs",
     "get_available_video_heights",
+    "get_media_preview",
     "list_episodes",
     "list_seasons",
 ]
