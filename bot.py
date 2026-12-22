@@ -1100,10 +1100,7 @@ async def cmd_search(client: Client, msg: Message):
         return
 
     title, artist, query = _parse_search_query(args)
-    reply = await msg.reply_text(
-        get_text(lang, "task_processing_started"),
-        reply_parameters=_reply_to_request(msg.id),
-    )
+    reply = await msg.reply_text(get_text(lang, "task_processing_started"))
     if reply is not None:
         await _enqueue_download(
             chat_id=msg.chat.id,
@@ -1206,7 +1203,6 @@ async def handle_url(client: Client, msg: Message):
     reply = await msg.reply_text(
         prompt,
         link_preview_options=_link_preview(url),
-        reply_parameters=_reply_to_request(msg.id),
         reply_markup=keyboard,
     )
     if reply is not None:
